@@ -1,0 +1,271 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <meta charset="UTF-8" />
+    <title>Thema Mind Map with Search</title>
+    <style>
+      body,
+      html {
+        height: 100%;
+        margin: 0;
+        padding: 0;
+        display: flex;
+        flex-direction: column;
+      }
+      #search-container {
+        padding: 8px;
+        background: #eee;
+        height: 50px;
+      }
+      #map {
+        height: calc(99vh - 50px);
+        flex: 1;
+        border: 1px solid #ccc;
+      }
+      input[type="search"] {
+        font-size: 16px;
+        width: 300px;
+        padding: 6px 10px;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="search-container">
+      <label for="search-input">Search Code or Topic: </label>
+      <input
+        type="search"
+        id="search-input"
+        autocomplete="off"
+        placeholder="e.g. ABQ or Dystopian"
+      />
+    </div>
+
+    <div id="map"></div>
+
+    <script src="https://cdn.jsdelivr.net/npm/regenerator-runtime"></script>
+    <script src="https://cdn.jsdelivr.net/npm/mind-elixir/dist/mind-elixir.js"></script>
+    <script>
+      window.onload = async function () {
+        const themaJSON = await fetch(
+          "https://public-thema.s3.us-west-2.amazonaws.com/20250410_Thema_v1.6_en.json"
+        ).then((res) => res.json());
+        const codeList = themaJSON.CodeList.ThemaCodes.Code;
+
+        function convertThemaToMindElixir(codeList) {
+          const nodesById = new Map();
+          for (const code of codeList) {
+            const notesPart = code.CodeNotes ? ` | Notes: ${code.CodeNotes}` : '';
+            const isNumericStart = /^\d/.test(code.CodeValue);
+            const style = isNumericStart ? { background: '#fffbdd' } : {};
+
+            nodesById.set(String(code.CodeValue), {
+              id: String(code.CodeValue),
+              topic: `${code.CodeValue} – ${code.CodeDescription}`,
+              hyperLink: `https://ns.editeur.org/thema/en/${code.CodeValue}`,
+              children: [],
+              tags: [notesPart, code.Modified].filter(Boolean),
+              originalTags: [notesPart, code.Modified].filter(Boolean), // Keep original tags
+              codeValue: code.CodeValue,
+              codeDescription: code.CodeDescription,
+              codeNotes: code.CodeNotes || '',
+              style,
+            });
+          }
+          const roots = [];
+          for (const code of codeList) {
+            const node = nodesById.get(String(code.CodeValue));
+            if (
+              String(code.CodeParent) &&
+              nodesById.has(String(code.CodeParent))
+            ) {
+              nodesById.get(String(code.CodeParent)).children.push(node);
+            } else {
+              roots.push(node);
+            }
+          }
+          return roots;
+        }
+
+        function countDescendants(node) {
+          if (!node.children || node.children.length === 0) {
+            node.descendantsCount = 0;
+            return 0;
+          }
+          let total = 0;
+          for (const child of node.children) {
+            total += 1 + countDescendants(child);
+          }
+          node.descendantsCount = total;
+          if (total > 0) {
+            node.tags = [`${total} items`, ...node.originalTags];
+          }
+          return total;
+        }
+
+        // Count only visible descendants after filtering
+        function countVisibleDescendants(node) {
+          if (!node.children || node.children.length === 0) {
+            node.visibleCount = 0;
+            return 0;
+          }
+          let total = 0;
+          for (const child of node.children) {
+            if (!child._hidden) {
+              total += 1 + countVisibleDescendants(child);
+            }
+          }
+          node.visibleCount = total;
+          return total;
+        }
+
+        // Update topic display with visible count
+        function updateTopicWithVisibleCount(node) {
+          if (node.children && node.children.length > 0) {
+            if (node.visibleCount > 0) {
+              node.tags = [`${node.visibleCount} items`, ...(node.originalTags || [])];
+            } else {
+              node.tags = [...(node.originalTags || [])];
+            }
+          } else if (node.descendantsCount === 0) { // Also handle leaf nodes
+             node.tags = [...(node.originalTags || [])];
+          }
+          if (node.children) {
+            node.children.forEach(updateTopicWithVisibleCount);
+          }
+        }
+
+        function collapseDeep(node, level = 0) {
+          node.expanded = level === 0;
+          if (node.children) {
+            for (const child of node.children) collapseDeep(child, level + 1);
+          }
+        }
+
+        // Search/filter nodes by keyword
+        // Returns true if node or descendants match
+        function filterNodes(node, keyword) {
+          if (!keyword) {
+            node.expanded = node.level === 0;
+            node._hidden = false;
+            if (node.children) {
+              node.children.forEach((c) => filterNodes(c, keyword));
+            }
+            return true;
+          }
+          const lower = keyword.toLowerCase();
+          const selfMatch =
+            (node.codeValue && node.codeValue.toString().toLowerCase().includes(lower)) ||
+            (node.codeDescription && node.codeDescription.toLowerCase().includes(lower)) ||
+            (node.codeNotes && node.codeNotes.toLowerCase().includes(lower)) ||
+            node.topic.toLowerCase().includes(lower) ||
+            node.id.toLowerCase().includes(lower);
+
+          let childMatch = false;
+          if (node.children) {
+            childMatch = node.children
+              .map((c) => filterNodes(c, keyword))
+              .some(Boolean);
+          }
+
+          const matched = selfMatch || childMatch;
+          node._hidden = !matched;
+          node.expanded = !(!childMatch && matched && node.level > 0); // collapse if no matching children
+
+          return matched;
+        }
+
+        const mindDataRoots = convertThemaToMindElixir(codeList);
+        const rootNode = {
+          id: "thema-root",
+          topic: "Thema Classification",
+          children: mindDataRoots,
+          originalTags: [], // Initialize originalTags for root node
+        };
+
+        countDescendants(rootNode);
+        collapseDeep(rootNode);
+
+        const mind = new MindElixir({
+          el: "#map",
+          direction: MindElixir.SIDE,
+          data: { nodeData: rootNode, linkData: {}, direction: 0 },
+          draggable: true,
+          contextMenu: true,
+          toolBar: true,
+          nodeMenu: true,
+          keypress: true,
+        });
+
+        mind.init();
+
+        // Add levels to nodes (needed for filter logic)
+        function setLevels(node, level = 0) {
+          node.level = level;
+          if (node.children)
+            node.children.forEach((c) => setLevels(c, level + 1));
+        }
+        setLevels(rootNode);
+
+        // Custom render to hide nodes (Mind-elixir does not support _hidden, so we remove nodes from children temporarily)
+        // We'll patch mind.data.nodeData before render
+
+        function updateVisibleNodes(node) {
+          if (!node.children) return;
+          node.children = node.children.filter((c) => !c._hidden);
+          node.children.forEach(updateVisibleNodes);
+        }
+
+        // Save original children to restore after filtering
+        const originalChildrenMap = new Map();
+
+        function backupOriginalChildren(node) {
+          originalChildrenMap.set(
+            node.id,
+            node.children ? [...node.children] : []
+          );
+          if (node.children) node.children.forEach(backupOriginalChildren);
+        }
+        backupOriginalChildren(rootNode);
+
+        function restoreOriginalChildren(node) {
+          node.children = originalChildrenMap.get(node.id) || [];
+          if (node.children) node.children.forEach(restoreOriginalChildren);
+        }
+
+        const searchInput = document.getElementById("search-input");
+
+        function debounce(func, delay) {
+          let timeout;
+          return function (...args) {
+            clearTimeout(timeout);
+            timeout = setTimeout(() => func.apply(this, args), delay);
+          };
+        }
+        
+        searchInput.addEventListener("input", debounce(function() {
+          const val = this.value.trim();
+
+          restoreOriginalChildren(rootNode);
+          filterNodes(rootNode, val);
+          updateVisibleNodes(rootNode);
+          
+          // Recalculate visible counts after filtering
+          countVisibleDescendants(rootNode);
+          if (val) {
+            updateTopicWithVisibleCount(rootNode);
+          } else {
+            // Restore original counts when search is cleared
+            countDescendants(rootNode);
+          }
+          
+          // Change direction based on filter state
+          const direction = val ? MindElixir.RIGHT : MindElixir.SIDE;
+          mind.direction = direction;
+          
+          mind.init(rootNode);
+        }, 1000));
+      };
+    </script>
+  </body>
+</html>
+</html>
